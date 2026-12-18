@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
+import type { Env } from '../src/types';
 import { StorageService } from '../src/services/storage';
 import { handleAuthenticatedRoute } from '../src/router-authenticated';
 import { handlePublicUploadAttachment } from '../src/handlers/attachments';
@@ -37,6 +38,7 @@ async function fixture(ctx: TestContext) {
       file_name TEXT, size INTEGER, size_name TEXT, key TEXT);
     CREATE TABLE folders(id TEXT PRIMARY KEY, user_id TEXT, name TEXT,
       created_at TEXT, updated_at TEXT);
+    CREATE TABLE user_revisions(user_id TEXT PRIMARY KEY, revision_date TEXT NOT NULL);
     CREATE TABLE devices(user_id TEXT, push_token TEXT);
   `);
   const db: any = {
@@ -52,7 +54,7 @@ async function fixture(ctx: TestContext) {
       return statement;
     },
   };
-  ctx.mock.method(StorageService.prototype, 'updateRevisionDate', async () => revision);
+  const updateRevision = ctx.mock.method(StorageService.prototype, 'updateRevisionDate');
   ctx.mock.method(StorageService.prototype, 'createAuditLog', async () => {});
   ctx.mock.method(StorageService.prototype, 'getConfigValue', async () => null);
   ctx.mock.method(StorageService.prototype, 'pruneAuditLogs', async () => {});
@@ -85,7 +87,36 @@ async function fixture(ctx: TestContext) {
     return response;
   };
   const attachment = { id: attachmentId, cipherId: id, fileName: await encrypt('file.txt'), key: null, size: 7, sizeName: '7 B' };
-  return { storage, base, env, sqlite, route, deletedBlobs, notifications, attachment };
+  return { storage, base, env, sqlite, route, deletedBlobs, notifications, attachment, updateRevision };
+}
+
+function mockSync(ctx: TestContext, env: Env, passkeyCount = () => 0) {
+  const user = { id: owner, email: 'owner@example.test', status: 'active' } as any;
+  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
+  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
+  const countPasskeys: StorageService['countAccountPasskeyCredentialsByUserId'] = async (userId, purpose) => {
+    assert.equal(userId, owner);
+    assert.equal(purpose, 'twoFactor');
+    return passkeyCount();
+  };
+  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', countPasskeys);
+  const cache = new Map<string, Response>();
+  const previousCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
+    match: async (request: Request) => cache.get(request.url)?.clone(),
+    put: async (request: Request, response: Response) => { cache.set(request.url, response); },
+  } } });
+  ctx.after(() => {
+    if (previousCaches) Object.defineProperty(globalThis, 'caches', previousCaches);
+    else Reflect.deleteProperty(globalThis, 'caches');
+  });
+  const sync = async () => {
+    const request = new Request('https://vault.example.test/api/sync?excludeDomains=true&excludeSends=true');
+    const response = await handleAuthenticatedRoute(request, env, owner, user, '/api/sync', 'GET');
+    assert.equal(response?.status, 200);
+    return await response!.json() as any;
+  };
+  return { sync, cache };
 }
 
 test('whole-second SDK saves accept the current second and reject stale or fractional revisions', async (ctx) => {
@@ -97,6 +128,89 @@ test('whole-second SDK saves accept the current second and reject stale or fract
     assert.equal((await f.route(path, 'PUT', { name, lastKnownRevisionDate })).status, 400);
   }
   assert.equal((await f.route(path, 'PUT', { name, lastKnownRevisionDate: '2026-10-04T00:00:00Z' })).status, 200);
+});
+
+test('a login saved with an offset whole second round-trips through sync at full precision', async (ctx) => {
+  const f = await fixture(ctx);
+  const stored = '2026-10-04T00:00:00.456Z';
+  await f.storage.saveCipher({ ...f.base, updatedAt: stored });
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.parse(stored) });
+  const { sync } = mockSync(ctx, f.env);
+
+  const path = `/api/ciphers/${id}`;
+  const login = { ...f.base.login, username: await encrypt('Edited username') };
+  const outdated = await f.route(path, 'PUT', {
+    type: 1, name: f.base.name, login, LastKnownRevisionDate: '2026-10-04T07:59:59+08:00',
+  });
+  assert.equal(outdated.status, 400);
+  const save = await f.route(path, 'PUT', {
+    type: 1, name: f.base.name, login, LastKnownRevisionDate: '2026-10-04T08:00:00+08:00',
+  });
+  assert.equal(save.status, 200);
+  const saved = await save.json() as any;
+  assert.equal(saved.revisionDate, '2026-10-04T00:00:00.457Z');
+  const [item] = (await sync()).ciphers;
+  assert.equal(item.id, id);
+  assert.equal(item.login.username, login.username);
+  assert.equal(item.login.password, login.password);
+  assert.equal(item.revisionDate, saved.revisionDate);
+  assert.equal(item.revisionDate, (await f.storage.getCipherForUser(id, owner))?.updatedAt);
+
+  ctx.mock.timers.tick(2);
+  const notes = await encrypt('New note');
+  const next = await f.route(path, 'PUT', {
+    type: 1, name: f.base.name, login: item.login, notes, lastKnownRevisionDate: item.revisionDate,
+  });
+  assert.equal(next.status, 200);
+  const edited = await next.json() as any;
+  assert.equal(edited.revisionDate, '2026-10-04T00:00:00.458Z');
+  const [resynced] = (await sync()).ciphers;
+  assert.equal(resynced.notes, notes);
+  assert.equal(resynced.revisionDate, edited.revisionDate);
+});
+
+test('stale fractional revisions are rejected even one millisecond across a second boundary', async (ctx) => {
+  const f = await fixture(ctx);
+  const name = await encrypt('Stale title');
+  for (const [updatedAt, lastKnownRevisionDate] of [
+    ['2026-10-04T00:00:00.456Z', '2026-10-04T00:00:00.455Z'],
+    ['2026-10-04T00:00:00.456Z', '2026-10-04T08:00:00.000+08:00'],
+    ['2026-10-04T00:00:01.000Z', '2026-10-04T00:00:00.999Z'],
+  ]) {
+    await f.storage.saveCipher({ ...f.base, updatedAt });
+    const response = await f.route(`/api/ciphers/${id}`, 'PUT', { name, lastKnownRevisionDate });
+    assert.equal(response.status, 400, lastKnownRevisionDate);
+    assert.match(await response.text(), /out of date/);
+    const saved = await f.storage.getCipherForUser(id, owner);
+    assert.equal(saved?.updatedAt, updatedAt);
+    assert.equal(saved?.name, f.base.name);
+  }
+  assert.equal(f.updateRevision.mock.callCount(), 0);
+  assert.equal(f.notifications.length, 0);
+});
+
+test('two whole-second saves race on the exact stored revision and only the winner has side effects', async (ctx) => {
+  const f = await fixture(ctx);
+  const stored = '2026-10-04T00:00:00.456Z';
+  await f.storage.saveCipher({ ...f.base, updatedAt: stored });
+  await f.storage.saveAttachment(f.attachment);
+  ctx.mock.method(Date, 'now', () => Date.parse(stored));
+  const update = ctx.mock.method(StorageService.prototype, 'updateCipherIfUnchanged');
+  // Prepare both requests before dispatch so each reads the same snapshot.
+  const edits = await Promise.all(['A', 'B'].map(async (title) => ({
+    name: await encrypt(title), lastKnownRevisionDate: '2026-10-04T00:00:00Z',
+    attachments2: { [attachmentId]: { fileName: await encrypt(`${title}.txt`) } },
+  })));
+  const responses = await Promise.all(edits.map((edit) => f.route(`/api/ciphers/${id}`, 'PUT', edit)));
+  assert.deepEqual(update.mock.calls.map((call) => call.arguments[1]), [stored, stored]);
+  assert.deepEqual(responses.map((r) => r.status).sort(), [200, 400]);
+  const winner = edits[responses.findIndex((r) => r.status === 200)];
+  const saved = await f.storage.getCipherForUser(id, owner);
+  assert.equal(saved?.updatedAt, '2026-10-04T00:00:00.457Z');
+  assert.equal(saved?.name, winner.name);
+  assert.equal((await f.storage.getAttachment(attachmentId))?.fileName, winner.attachments2[attachmentId].fileName);
+  assert.equal(f.updateRevision.mock.callCount(), 1);
+  assert.equal(f.notifications.length, 2); // One vault sync and one cipher update.
 });
 
 test('cipher writes normalize blank optional passkey metadata without accepting plaintext', async (ctx) => {
@@ -139,34 +253,8 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
   const login = { Username: f.base.login.username, Uris: [{ Uri: uri, UriChecksum: checksum, Match: 3, extra: 1 }] };
   await f.storage.saveCipher({ ...f.base, Login: login, login: { ...login, username: null } as any });
 
-  const user = { id: owner, email: 'owner@example.test', status: 'active' } as any;
-  ctx.mock.method(StorageService.prototype, 'getUserById', async () => user);
-  ctx.mock.method(StorageService.prototype, 'getRevisionDate', async () => revision);
-  ctx.mock.method(StorageService.prototype, 'getAccountPasskeyCredentialsByUserId', async () => []);
   let count = 0;
-  const countPasskeys: StorageService['countAccountPasskeyCredentialsByUserId'] = async (userId, purpose) => {
-    assert.equal(userId, owner);
-    assert.equal(purpose, 'twoFactor');
-    return count;
-  };
-  ctx.mock.method(StorageService.prototype, 'countAccountPasskeyCredentialsByUserId', countPasskeys);
-  const cache = new Map<string, Response>();
-  const previousCaches = Object.getOwnPropertyDescriptor(globalThis, 'caches');
-  Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
-    match: async (request: Request) => cache.get(request.url)?.clone(),
-    put: async (request: Request, response: Response) => { cache.set(request.url, response); },
-  } } });
-  ctx.after(() => {
-    if (previousCaches) Object.defineProperty(globalThis, 'caches', previousCaches);
-    else Reflect.deleteProperty(globalThis, 'caches');
-  });
-  const sync = async () => {
-    const request = new Request('https://vault.example.test/api/sync?excludeDomains=true&excludeSends=true');
-    const response = await handleAuthenticatedRoute(request, f.env, owner, user, '/api/sync', 'GET');
-    assert.equal(response?.status, 200);
-    return await response!.json() as any;
-  };
-
+  const { sync, cache } = mockSync(ctx, f.env, () => count);
   const initial = await sync();
   assert.equal(initial.profile.twoFactorEnabled, false);
   assert.equal(Object.hasOwn(initial.ciphers[0], 'Login'), false);
@@ -183,6 +271,7 @@ test('sync canonicalizes stored login aliases and reports passkey-only two-step 
 
 test('direct attachment upload preserves the revision from metadata creation for a subsequent cipher save', async (ctx) => {
   const f = await fixture(ctx);
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.parse(revision) + 456 });
   f.env.JWT_SECRET = 'synthetic-attachment-test-secret-for-signing';
   f.env.ATTACHMENTS.get = async () => null;
   let uploaded = '';
@@ -192,15 +281,28 @@ test('direct attachment upload preserves the revision from metadata creation for
   assert.equal(created.status, 200);
   const metadata = await created.json() as any;
   const lastKnownRevisionDate = metadata.cipherResponse.revisionDate;
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(lastKnownRevisionDate, '2026-10-04T00:00:00.456Z');
+  ctx.mock.timers.tick(10);
   const upload = await handlePublicUploadAttachment(new Request(metadata.url, {
     method: 'PUT', body: 'payload', headers: { 'Content-Length': '7' },
   }), f.env, id, metadata.attachmentId);
   assert.equal(upload.status, 201);
   assert.equal(uploaded, 'payload');
   assert.equal((await f.storage.getCipherForUser(id, owner))?.updatedAt, lastKnownRevisionDate);
-  assert.equal((await f.route(path, 'PUT', { name: await encrypt('Changed'), lastKnownRevisionDate })).status, 200);
-  assert.equal((await f.route(path, 'PUT', { name: await encrypt('Stale'), lastKnownRevisionDate })).status, 400);
+  assert.equal(await f.storage.getRevisionDate(owner), '2026-10-04T00:00:00.466Z');
+  assert.equal(f.updateRevision.mock.callCount(), 2); // Both creation and upload invalidate sync.
+  const name = await encrypt('Changed');
+  assert.equal((await f.route(path, 'PUT', { name, lastKnownRevisionDate })).status, 200);
+  const stale = await f.route(path, 'PUT', {
+    name: await encrypt('Stale'), lastKnownRevisionDate,
+    attachments2: { [metadata.attachmentId]: { fileName: await encrypt('Stale file') } },
+  });
+  assert.equal(stale.status, 400);
+  assert.match(await stale.text(), /out of date/);
+  assert.equal((await f.storage.getCipherForUser(id, owner))?.name, name);
+  assert.equal((await f.storage.getAttachment(metadata.attachmentId))?.fileName, f.attachment.fileName);
+  assert.equal(f.updateRevision.mock.callCount(), 3);
+  assert.equal(f.notifications.length, 6);
 });
 
 for (const method of ['PUT', 'POST']) {
